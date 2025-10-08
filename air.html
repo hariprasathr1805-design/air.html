@@ -1,0 +1,176 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Air Writing Web with PDF – Write & Erase</title>
+<style>
+  body { margin:0; overflow:hidden; background:black; font-family:sans-serif; }
+  #pdf_canvas { z-index:0; position:absolute; top:0; left:0; }
+  #video_canvas { z-index:1; position:absolute; top:0; left:0; opacity:0.4; }
+  #draw_canvas { z-index:2; position:absolute; top:0; left:0; }
+  video { display:none; }
+  #msg { position:absolute; top:10px; left:10px; background: rgba(0,0,0,0.6); padding:8px 12px; border-radius:8px; color:white; z-index:3; }
+  #controls { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); display:flex; gap:10px; background: rgba(0,0,0,0.6); padding:10px 15px; border-radius:10px; z-index:3; }
+  input, button { padding:6px 10px; border-radius:6px; border:1px solid #555; background:#222; color:white; cursor:pointer; }
+  button:hover { background:#333; }
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.min.js"></script>
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js";
+</script>
+</head>
+<body>
+<div id="msg">📷 Initializing camera...</div>
+<canvas id="pdf_canvas"></canvas>
+<canvas id="video_canvas"></canvas>
+<canvas id="draw_canvas"></canvas>
+<video id="input_video" autoplay playsinline></video>
+
+<div id="controls">
+  <input type="file" id="pdfUpload" accept="application/pdf">
+  <button id="prevPage">⬅️ Prev</button>
+  <button id="nextPage">➡️ Next</button>
+</div>
+
+<script>
+const videoElement = document.getElementById("input_video");
+const pdfCanvas = document.getElementById("pdf_canvas");
+const videoCanvas = document.getElementById("video_canvas");
+const drawCanvas = document.getElementById("draw_canvas");
+const pdfCtx = pdfCanvas.getContext("2d");
+const videoCtx = videoCanvas.getContext("2d");
+const drawCtx = drawCanvas.getContext("2d");
+const msg = document.getElementById("msg");
+
+let prevX = null, prevY = null;
+let mode = "move";
+let drawColor = "yellow";
+let pdfDoc = null, currentPage = 1;
+
+function resize() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  [pdfCanvas, videoCanvas, drawCanvas].forEach(c => { c.width=w; c.height=h; });
+  if(pdfDoc) renderPage();
+}
+resize();
+window.addEventListener("resize", resize);
+
+let cameraStarted = false;
+async function startCamera() {
+  if(cameraStarted) return;
+  cameraStarted = true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video:true });
+    videoElement.srcObject = stream;
+    msg.textContent = "✅ Camera ready – raise your hand!";
+    startMediapipe();
+  } catch(err) {
+    msg.textContent = "❌ Please allow camera access and reload.";
+  }
+}
+
+function startMediapipe() {
+  const hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
+  hands.setOptions({ maxNumHands:1, modelComplexity:1, minDetectionConfidence:0.7, minTrackingConfidence:0.7 });
+  hands.onResults(onResults);
+
+  const camera = new Camera(videoElement, {
+    onFrame: async()=>await hands.send({image:videoElement}),
+    width:1280, height:720
+  });
+  camera.start();
+}
+
+function fingerUp(lm, tip, pip){ return lm[tip].y < lm[pip].y; }
+
+function onResults(results){
+  const w = videoCanvas.width;
+  const h = videoCanvas.height;
+
+  // Mirror video only
+  videoCtx.save();
+  videoCtx.clearRect(0,0,w,h);
+  videoCtx.translate(w,0);
+  videoCtx.scale(-1,1);
+  videoCtx.drawImage(results.image,0,0,w,h);
+  videoCtx.restore();
+
+  if(results.multiHandLandmarks?.length>0){
+    const lm = results.multiHandLandmarks[0];
+    const indexUp = fingerUp(lm,8,6);
+    const middleUp = fingerUp(lm,12,10);
+    const ringUp = fingerUp(lm,16,14);
+    const pinkyUp = fingerUp(lm,20,18);
+    const thumbUp = fingerUp(lm,4,3);
+
+    // Mirror X for drawing
+    const x = w - (lm[8].x * w);
+    const y = lm[8].y * h;
+
+    if(indexUp && !middleUp && !ringUp && !pinkyUp){ mode="write"; msg.textContent="✍️ Write Mode"; }
+    else if(indexUp && middleUp && !ringUp && !pinkyUp){ mode="move"; msg.textContent="👆 Move Mode"; }
+    else if(indexUp && middleUp && ringUp && pinkyUp && thumbUp){ mode="erase"; msg.textContent="🧽 Erase Mode"; }
+
+    if(prevX!=null && prevY!=null){
+      if(mode==="write"){
+        drawCtx.beginPath();
+        drawCtx.strokeStyle = drawColor;
+        drawCtx.lineWidth = 5;
+        drawCtx.lineCap = "round";
+        drawCtx.moveTo(prevX, prevY);
+        drawCtx.lineTo(x, y);
+        drawCtx.stroke();
+      } else if(mode==="erase"){
+        drawCtx.clearRect(x-25, y-25, 50, 50); // larger erase area
+      }
+    }
+
+    prevX = x;
+    prevY = y;
+
+  } else { prevX = null; prevY = null; }
+}
+
+// PDF Upload
+const uploadInput = document.getElementById("pdfUpload");
+const prevBtn = document.getElementById("prevPage");
+const nextBtn = document.getElementById("nextPage");
+
+uploadInput.addEventListener("change", e=>{
+  const file = e.target.files[0];
+  if(file){
+    const reader = new FileReader();
+    reader.onload=function(){
+      const typedarray=new Uint8Array(this.result);
+      pdfjsLib.getDocument(typedarray).promise.then(pdf=>{
+        pdfDoc=pdf; currentPage=1; renderPage();
+      });
+    };
+    reader.readAsArrayBuffer(file);
+  }
+  startCamera();
+});
+
+function renderPage(){
+  if(!pdfDoc) return;
+  pdfDoc.getPage(currentPage).then(page=>{
+    const viewport = page.getViewport({scale:1});
+    const scaleX = pdfCanvas.width/viewport.width;
+    const scaleY = pdfCanvas.height/viewport.height;
+    const renderViewport = page.getViewport({scale:Math.min(scaleX,scaleY)});
+    pdfCtx.clearRect(0,0,pdfCanvas.width,pdfCanvas.height);
+    page.render({canvasContext:pdfCtx, viewport:renderViewport});
+  });
+}
+
+prevBtn.addEventListener("click",()=>{ if(pdfDoc&&currentPage>1){ currentPage--; renderPage(); } });
+nextBtn.addEventListener("click",()=>{ if(pdfDoc&&currentPage<pdfDoc.numPages){ currentPage++; renderPage(); } });
+</script>
+</body>
+</html>
